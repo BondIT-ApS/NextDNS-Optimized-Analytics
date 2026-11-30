@@ -82,8 +82,15 @@ class AuthConfig(BaseModel):
 
 # Password hashing functions
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify a password against a hash."""
-    return pwd_context.verify(plain_password, hashed_password)
+    """Verify a password against a hash.
+
+    A password bcrypt refuses (over 72 bytes) or a hash passlib cannot read
+    is no match, never an error: the login answers 401, not 500.
+    """
+    try:
+        return pwd_context.verify(plain_password, hashed_password)
+    except ValueError:
+        return False
 
 
 def get_password_hash(password: str) -> str:
