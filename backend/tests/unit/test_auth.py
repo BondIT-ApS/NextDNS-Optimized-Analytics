@@ -19,7 +19,6 @@ from auth import (
 
 
 @pytest.mark.unit
-@pytest.mark.skip(reason="bcrypt/passlib compatibility issue with Python 3.14")
 def test_password_hashing():
     """Test password hashing produces a valid bcrypt hash."""
     password = "secure123"
@@ -32,7 +31,6 @@ def test_password_hashing():
 
 
 @pytest.mark.unit
-@pytest.mark.skip(reason="bcrypt/passlib compatibility issue with Python 3.14")
 def test_verify_password_correct():
     """Test password verification succeeds with correct password."""
     password = "correct_pass"
@@ -42,7 +40,6 @@ def test_verify_password_correct():
 
 
 @pytest.mark.unit
-@pytest.mark.skip(reason="bcrypt/passlib compatibility issue with Python 3.14")
 def test_verify_password_incorrect():
     """Test password verification fails with incorrect password."""
     password = "correct_pass"
@@ -164,7 +161,6 @@ def test_authenticate_user_invalid_password(monkeypatch):
 
 
 @pytest.mark.unit
-@pytest.mark.skip(reason="bcrypt/passlib compatibility issue with Python 3.14")
 def test_authenticate_user_with_hashed_password(monkeypatch):
     """Test user authentication with bcrypt hashed password."""
     plain_password = "secure123"
