@@ -6,11 +6,11 @@
 [![Made in Denmark](https://img.shields.io/badge/made%20in-Denmark%20🇩🇰-red?style=for-the-badge)](https://bondit.dk)
 [![Powered by Coffee](https://img.shields.io/badge/powered%20by-coffee%20☕-brown?style=for-the-badge)](https://bondit.dk)
 
-[![Docker Hub](https://img.shields.io/badge/Docker%20Hub-nextdns--optimized--analytics--frontend-blue?logo=docker&style=for-the-badge)](https://hub.docker.com/r/maboni82/nextdns-optimized-analytics-frontend)
-[![Docker Pulls](https://img.shields.io/docker/pulls/maboni82/nextdns-optimized-analytics-frontend?style=for-the-badge)](https://hub.docker.com/r/maboni82/nextdns-optimized-analytics-frontend)
-
-[![Docker Hub](https://img.shields.io/badge/Docker%20Hub-nextdns--optimized--analytics--backend-blue?logo=docker&style=for-the-badge)](https://hub.docker.com/r/maboni82/nextdns-optimized-analytics-backend)
-[![Docker Pulls](https://img.shields.io/docker/pulls/maboni82/nextdns-optimized-analytics-backend?style=for-the-badge)](https://hub.docker.com/r/maboni82/nextdns-optimized-analytics-backend)
+> [!WARNING]
+> **This project is decommissioned and the repository is archived (December 2026).**
+> BondIT no longer runs NextDNS Optimized Analytics, and it receives no further updates or security fixes.
+> The Docker Hub images (`maboni82/nextdns-optimized-analytics-{frontend,backend}`) have been removed.
+> The source code stays available here under its license; to use it, build the images yourself from this repository and fork it if you want to keep it maintained.
 
 ## 🔍 Building Better Insights, One DNS Brick at a Time
 
