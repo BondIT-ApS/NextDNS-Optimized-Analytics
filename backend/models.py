@@ -184,8 +184,10 @@ class ForceText(TypeDecorator):  # pylint: disable=too-many-ancestors
 Base = declarative_base()
 
 # Database connection setup
+# The driver is explicit: SQLAlchemy 2.1 made psycopg (v3) the default for
+# "postgresql://", but this app ships psycopg2-binary.
 DATABASE_URL = (
-    f"postgresql://{os.getenv('POSTGRES_USER')}:"
+    f"postgresql+psycopg2://{os.getenv('POSTGRES_USER')}:"
     f"{os.getenv('POSTGRES_PASSWORD')}@{os.getenv('POSTGRES_HOST')}:"
     f"{os.getenv('POSTGRES_PORT', '5432')}/"
     f"{os.getenv('POSTGRES_DB')}"

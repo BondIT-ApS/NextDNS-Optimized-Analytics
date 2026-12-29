@@ -1,27 +1,27 @@
 # file: backend/requirements.txt
 
 # FastAPI and ASGI server
-fastapi==0.141.1
-uvicorn[standard]==0.53.0
-python-multipart==0.0.32
-starlette==1.6.0  # Updated to fix CVE-2025-62727 DoS vulnerabilities - compatible with FastAPI 0.141.1
+fastapi==0.170.2
+uvicorn[standard]==0.58.0
+python-multipart==0.0.37
+starlette==1.11.2  # Updated to fix CVE-2025-62727 DoS vulnerabilities - compatible with FastAPI 0.170.2
 
 # Database
-sqlalchemy==2.0.54
+sqlalchemy==2.1.10
 psycopg2-binary==2.9.13
-alembic==1.20.0
+alembic==1.20.1
 
 # HTTP requests and scheduling
 requests==2.34.2
-apscheduler==3.11.3
+apscheduler==3.11.4
 cachetools>=7.1.4
 
 # System monitoring
 psutil==7.2.2
 
 # Authentication and security
-passlib[bcrypt]==1.9.5
-PyJWT[crypto]==2.15.0  # Replaced python-jose to avoid ecdsa vulnerabilities (CVE-2024-64396, CVE-2024-64459)
+passlib[bcrypt]==1.9.6
+PyJWT[crypto]==2.15.1  # Replaced python-jose to avoid ecdsa vulnerabilities (CVE-2024-64396, CVE-2024-64459)
 slowapi==0.1.10
 
 # Security: Pin transitive dependencies to fix CVE vulnerabilities
