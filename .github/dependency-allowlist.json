@@ -1,0 +1,46 @@
+{
+  "_about": [
+    "Deliberately deferred dependency majors, read by",
+    ".github/workflows/weekly-security-report.yml.",
+    "",
+    "FRESHNESS ONLY. An entry here removes a package from the *outdated*",
+    "counts and lists it under 'Deferred by policy' instead.",
+    "",
+    "An entry cannot hide an advisory, and that is enforced, not asserted:",
+    "before applying this file the workflow collects every package with an",
+    "open advisory and REFUSES the deferral for it — the package stays in",
+    "the outdated count, the weekly issue opens, and an ::error:: names it.",
+    "For npm that check reads a SECOND, full-tree `npm audit`, dev",
+    "dependencies included, because deferred packages are typically",
+    "devDependencies and the headline count is `npm audit --omit=dev`.",
+    "",
+    "A deferral is also refused when that ecosystem's scan did NOT",
+    "COMPLETE — every entry for it, that week. Nothing cleared the package,",
+    "and 'we could not look' must not be spent as 'we looked and it was",
+    "clean'. The entries stay intact; the packages are merely counted as",
+    "outdated until a week measures them. The weekly issue says which of",
+    "the two grounds applied per package.",
+    "",
+    "'deferred' is the version this repository is NOT taking, matched",
+    "against the latest published version as a dot-boundary prefix: '10'",
+    "matches 10.9.1 but not 11.0.0, and '19.3' matches 19.3.4 but not",
+    "19.4.0. An entry therefore expires by itself — when a newer major",
+    "ships, the package reappears in the report and the deferral has to be",
+    "argued again. An entry that matches nothing is reported as stale in the",
+    "workflow log. A malformed file fails the job.",
+    "",
+    "Every entry needs a reason a reader can act on and a revisit condition.",
+    "'Not now' is not a reason. Schema per entry: package, deferred, reason,",
+    "revisit, recorded (YYYY-MM-DD), optional source."
+  ],
+  "npm": [
+    {
+      "package": "typescript",
+      "deferred": "7",
+      "reason": "typescript-eslint 8.79.0 (latest) declares peer typescript \">=4.8.4 <6.1.0\" and refuses to load with TS 7. TypeScript 7 also removes the baseUrl option frontend/tsconfig.json still sets. Held at 6.0.3.",
+      "revisit": "when typescript-eslint publishes a release that supports TypeScript 7, and frontend/tsconfig.json no longer relies on baseUrl",
+      "recorded": "2026-12-29"
+    }
+  ],
+  "pypi": []
+}
