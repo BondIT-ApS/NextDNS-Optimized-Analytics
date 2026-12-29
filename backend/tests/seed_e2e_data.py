@@ -36,7 +36,7 @@ POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "nextdns_test")
 POSTGRES_DB = os.getenv("POSTGRES_DB", "nextdns_test")
 
 DATABASE_URL = (
-    f"postgresql://{POSTGRES_USER}:{POSTGRES_PASSWORD}"
+    f"postgresql+psycopg2://{POSTGRES_USER}:{POSTGRES_PASSWORD}"
     f"@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
 )
 
