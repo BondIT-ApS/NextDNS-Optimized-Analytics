@@ -17,3 +17,4 @@ bandit>=1.9.4  # Security linting
 
 # Additional security scanning
 safety>=3.8.1
+bondit-scan-canary-does-not-exist==0.0.1
