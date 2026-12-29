@@ -190,6 +190,12 @@ jobs:
             paths+=("$(dirname "$pyp")")
           done < <(find . -maxdepth 3 -name "pyproject.toml" -not -path "./node_modules/*" -not -path "./.venv/*")
 
+          # Safety scans a directory, and every requirements file in backend/
+          # plus backend/pyproject.toml resolve to the same one. Scan each
+          # directory once: repeating it counted the same findings 3x and
+          # tripled the API calls (a repeat call is what failed on the first
+          # hardened dry run).
+          declare -A safety_done=()
           for p in "${paths[@]}"; do
             slug=$(echo "$p" | tr '/.' '__')
             # pyvuln_ prefix: py_* would also match py_outdated_* files.
@@ -203,6 +209,12 @@ jobs:
               else
                 target="$p"
               fi
+              if [ -n "${safety_done[$target]:-}" ]; then
+                echo "  $p: covered by the Safety scan of $target"
+                echo "::endgroup::"
+                continue
+              fi
+              safety_done[$target]=1
               # Tell Safety this is the *repo* — without this it derives the
               # project name from the target directory, which makes scans of
               # backend/, api/, etc. report as those generic folder names on
