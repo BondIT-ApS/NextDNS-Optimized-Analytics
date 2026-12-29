@@ -12,10 +12,35 @@
 #             SAFETY_API_KEY is not configured on the repo.
 #   • Node:   npm audit (no API key needed).
 #   • Outdated: pip list --outdated + npm outdated, surfaced inline.
-#   • Issue opens whenever vulns > 0 OR outdated > 0 (the whole point).
+#   • Issue opens whenever vulns > 0 OR outdated > 0 OR the scan was
+#     incomplete (the whole point).
 #   • Updates the existing weekly issue in place — no inbox flood.
 #   • Auto-closes the previous week's issue when the new scan is fully clean.
 #   • Assigns @MaBoNi, labels security/automated/maintenance, sets Type: Task.
+#
+# A FAILED INSTALL IS NOT A CLEAN 0
+# ---------------------------------
+# Every install the scan depends on (pip install -r per requirements file,
+# npm install per package.json, the scanner tooling itself) has its exit code
+# checked, and every scanner's JSON is shape-checked before it is counted.
+# When one fails, the manifest is recorded in .audit/incomplete.txt, its
+# numbers are NOT counted, the report gets a "⚠️ Scan incomplete" section
+# with the tail of the output, the weekly issue opens, and the run goes red.
+#
+# This used to be `pip install … >/dev/null 2>&1 || true`: on Python 3.15
+# (what `python-version: 3.x` resolved to) the backend pins had no wheels,
+# the install died, `pip list --outdated` ran against an empty venv and the
+# report said "0 outdated" for months (seen in other BondIT repos). The scan
+# now runs on the interpreter and Node major the images ship
+# (Dockerfile.backend, Dockerfile.frontend).
+#
+# DEFERRED MAJORS
+# ---------------
+# Deliberately deferred majors live in .github/dependency-allowlist.json with
+# a reason each: they leave the OUTDATED counts and are listed under
+# "Deferred by policy" instead. Freshness only — a deferral is refused when
+# the package has an open advisory, or when that ecosystem's scan was
+# incomplete. See the file's `_about`.
 #
 # REQUIREMENTS
 # ------------
@@ -25,6 +50,11 @@
 # -----------
 # Author:   Rosie (for Mr. Bond)
 # Cadence:  Mondays 09:00 UTC (10:00 CET); also workflow_dispatch.
+#
+# TESTING
+# -------
+# gh workflow run weekly-security-report.yml --ref <branch> -f dry_run=true
+# builds the report into the job summary and touches no issue.
 # ============================================================================
 
 name: 🛡️ Weekly Security Report
@@ -34,6 +64,11 @@ on:
     # Mondays 09:00 UTC = 10:00 CET / 11:00 CEST
     - cron: '0 9 * * 1'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run — write the report to the job summary only; do not create, update or close the issue'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,12 +83,60 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      # ── Incomplete-scan bookkeeping, shared by every scan step ──────────
+      # mark_incomplete <ecosystem> <manifest> <reason> [log]
+      # One line per failure in .audit/incomplete.txt (tab-separated), and
+      # the last 40 lines of the failing command's output next to it.
+      - name: Scan helpers
+        run: |
+          mkdir -p .audit/incomplete
+          : > .audit/incomplete.txt
+          cat > "$RUNNER_TEMP/scan-lib.sh" <<'LIB'
+          mark_incomplete() {
+            local eco="$1" manifest="$2" reason="$3" log="${4:-}" idx
+            mkdir -p .audit/incomplete
+            printf '%s\t%s\t%s\n' "$eco" "$manifest" "$reason" >> .audit/incomplete.txt
+            idx=$(wc -l < .audit/incomplete.txt | tr -d ' ')
+            if [ -n "$log" ] && [ -s "$log" ]; then
+              tail -n 40 "$log" > ".audit/incomplete/${idx}.log"
+            else
+              echo "(no output captured)" > ".audit/incomplete/${idx}.log"
+            fi
+            echo "::error title=Scan incomplete::${eco} — ${manifest}: ${reason}"
+            echo "----- last 40 lines -----"
+            cat ".audit/incomplete/${idx}.log"
+            echo "-------------------------"
+          }
+          LIB
+
+      # ── Runtimes the project actually ships ─────────────────────────────
+      # Installing the backend pins on whatever `3.x` / `lts/*` resolves to
+      # breaks the moment a new interpreter ships before wheels do — which is
+      # exactly how the backend went unscanned. Read the versions from the
+      # Dockerfiles so the scan cannot drift from production.
+      - name: Resolve project runtimes
+        id: runtimes
+        run: |
+          py=$(sed -nE 's/^FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?python:([0-9]+\.[0-9]+).*/\2/p' Dockerfile.backend 2>/dev/null | head -n1)
+          node=$(sed -nE 's/^FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?node:([0-9]+).*/\2/p' Dockerfile.frontend 2>/dev/null | head -n1)
+          if [ -z "$py" ]; then
+            echo "::warning::could not read the Python version from Dockerfile.backend — scanning on 3.x"
+            py=3.x
+          fi
+          if [ -z "$node" ]; then
+            echo "::warning::could not read the Node version from Dockerfile.frontend — scanning on lts/*"
+            node='lts/*'
+          fi
+          echo "python=$py" >> "$GITHUB_OUTPUT"
+          echo "node=$node" >> "$GITHUB_OUTPUT"
+          echo "Python $py, Node $node"
+
       # ── Detect Python projects ──────────────────────────────────────────
       - name: Detect Python project
         id: detect-py
         run: |
-          if find . -maxdepth 3 \( -name "requirements*.txt" -o -name "pyproject.toml" \) \
-               -not -path "./node_modules/*" -not -path "./.venv/*" -print -quit | grep -q .; then
+          if [ -n "$(find . -maxdepth 3 \( -name "requirements*.txt" -o -name "pyproject.toml" \) \
+               -not -path "./node_modules/*" -not -path "./.venv/*" -print -quit)" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
@@ -63,13 +146,17 @@ jobs:
         if: steps.detect-py.outputs.present == 'true'
         uses: actions/setup-python@v6
         with:
-          python-version: '3.x'
+          python-version: ${{ steps.runtimes.outputs.python }}
 
       - name: Install Python audit tooling
         if: steps.detect-py.outputs.present == 'true'
         run: |
-          python -m pip install --upgrade pip
-          pip install safety pip-audit
+          # shellcheck disable=SC1091
+          source "$RUNNER_TEMP/scan-lib.sh"
+          log="$RUNNER_TEMP/py-tooling.log"
+          if ! { python -m pip install --upgrade pip && pip install safety pip-audit; } > "$log" 2>&1; then
+            mark_incomplete pypi "safety / pip-audit (scanner install)" "pip install of the audit tooling failed" "$log"
+          fi
 
       # ── Python vulnerability scan (Safety preferred, pip-audit fallback)
       - name: Python vulnerability scan
@@ -78,6 +165,8 @@ jobs:
         env:
           SAFETY_API_KEY: ${{ secrets.SAFETY_API_KEY }}
         run: |
+          # shellcheck disable=SC1091
+          source "$RUNNER_TEMP/scan-lib.sh"
           mkdir -p .audit
           : > .audit/python_findings.json
 
@@ -103,10 +192,12 @@ jobs:
 
           for p in "${paths[@]}"; do
             slug=$(echo "$p" | tr '/.' '__')
-            out=".audit/py_${slug}.json"
+            # pyvuln_ prefix: py_* would also match py_outdated_* files.
+            out=".audit/pyvuln_${slug}.json"
+            log="$RUNNER_TEMP/pyvuln_${slug}.log"
+            n=0
             echo "::group::scan $p"
             if [ "$scanner" = "safety" ]; then
-              # `safety scan` is the v3 interface; --output json emits a structured report
               if [ -f "$p" ]; then
                 target="$(dirname "$p")"
               else
@@ -118,21 +209,34 @@ jobs:
               # the Safety platform instead of the actual repo.
               repo_name="${GITHUB_REPOSITORY##*/}"
               printf '[project]\nid = %s\nname = %s\n' "$repo_name" "$repo_name" > "$target/.safety-project.ini"
-              safety scan --target "$target" --output json > "$out" 2>/dev/null || true
+              # `safety scan` is the v3 interface; --output json emits a structured report.
+              # Exits non-zero when it finds something — the JSON decides.
+              safety scan --target "$target" --output json > "$out" 2> "$log" || true
               rm -f "$target/.safety-project.ini"
-              # Best-effort vuln count
-              n=$(jq '[(.scan_results.projects // [])[]?.files[]?.results.dependencies[]?.vulnerabilities[]?] | length' "$out" 2>/dev/null)
-              n="${n:-0}"
+              if ! jq -e 'has("scan_results")' "$out" >/dev/null 2>&1; then
+                echo "::endgroup::"
+                mark_incomplete pypi "$p" "safety scan produced no valid JSON report" "$log"
+                rm -f "$out"
+                continue
+              fi
+              n=$(jq '[(.scan_results.projects // [])[]?.files[]?.results.dependencies[]?.vulnerabilities[]?] | length' "$out")
             else
+              # pip-audit exits 1 when it finds something — the JSON decides.
               if [ -f "$p" ]; then
-                pip-audit --requirement "$p" --format json --output "$out" || true
+                pip-audit --requirement "$p" --format json --output "$out" > "$log" 2>&1 || true
               else
-                (cd "$p" && pip-audit --format json --output "/tmp/${slug}.json") || true
+                (cd "$p" && pip-audit --format json --output "/tmp/${slug}.json") > "$log" 2>&1 || true
                 cp "/tmp/${slug}.json" "$out" 2>/dev/null || true
               fi
-              n=$(jq '[(.dependencies // [])[]? | (.vulns // [])[]?] | length' "$out" 2>/dev/null)
-              n="${n:-0}"
+              if ! jq -e '(.dependencies | type) == "array"' "$out" >/dev/null 2>&1; then
+                echo "::endgroup::"
+                mark_incomplete pypi "$p" "pip-audit produced no valid JSON report" "$log"
+                rm -f "$out"
+                continue
+              fi
+              n=$(jq '[(.dependencies // [])[]? | (.vulns // [])[]?] | length' "$out")
             fi
+            n="${n:-0}"
             echo "  $p: $n vulns"
             total=$((total + n))
             echo "::endgroup::"
@@ -144,6 +248,8 @@ jobs:
         if: steps.detect-py.outputs.present == 'true'
         id: py-outdated
         run: |
+          # shellcheck disable=SC1091
+          source "$RUNNER_TEMP/scan-lib.sh"
           mkdir -p .audit
           : > .audit/py_outdated.json
           total=0
@@ -151,18 +257,27 @@ jobs:
           while IFS= read -r req; do
             slug=$(echo "$req" | tr '/.' '__')
             venv="/tmp/venv_${slug}"
-            python -m venv "$venv" >/dev/null 2>&1
-            # shellcheck disable=SC1090
-            source "$venv/bin/activate"
-            pip install --quiet --upgrade pip >/dev/null 2>&1
-            pip install --quiet -r "$req" >/dev/null 2>&1 || true
-            out=$(pip list --outdated --format json 2>/dev/null || echo "[]")
+            log="$RUNNER_TEMP/pyinstall_${slug}.log"
+            # A failed install leaves an empty or partial venv, and
+            # `pip list --outdated` over that is a confident, wrong "0".
+            if ! { python -m venv "$venv" \
+                   && "$venv/bin/python" -m pip install --upgrade pip \
+                   && "$venv/bin/python" -m pip install -r "$req"; } > "$log" 2>&1; then
+              mark_incomplete pypi "$req" "pip install -r failed on Python $(python -c 'import platform; print(platform.python_version())')" "$log"
+              echo "  $req: install FAILED — not counted"
+              continue
+            fi
+            if ! out=$("$venv/bin/python" -m pip list --outdated --format json 2> "$log") \
+               || ! jq -e 'type == "array"' <<<"$out" >/dev/null 2>&1; then
+              mark_incomplete pypi "$req" "pip list --outdated produced no valid JSON" "$log"
+              echo "  $req: outdated check FAILED — not counted"
+              continue
+            fi
             echo "$out" > ".audit/py_outdated_${slug}.json"
-            n=$(echo "$out" | jq 'length' 2>/dev/null)
+            n=$(echo "$out" | jq 'length')
             n="${n:-0}"
             echo "  $req: $n outdated"
             total=$((total + n))
-            deactivate
           done < <(find . -maxdepth 3 -name "requirements*.txt" -not -path "./node_modules/*" -not -path "./.venv/*")
           echo "outdated_count=$total" >> "$GITHUB_OUTPUT"
 
@@ -182,57 +297,264 @@ jobs:
         if: steps.detect-node.outputs.present == 'true'
         uses: actions/setup-node@v6
         with:
-          node-version: 'lts/*'
+          node-version: ${{ steps.runtimes.outputs.node }}
 
       # ── Node vulnerability + outdated scan ──────────────────────────────
       - name: Node audit & outdated
         if: steps.detect-node.outputs.present == 'true'
         id: node
         run: |
+          # shellcheck disable=SC1091
+          source "$RUNNER_TEMP/scan-lib.sh"
           mkdir -p .audit
           vulns_total=0
           outdated_total=0
           while IFS= read -r pkg; do
             dir=$(dirname "$pkg")
             slug=$(echo "$dir" | tr '/.' '__')
+            log="$RUNNER_TEMP/npm_${slug}.log"
+            n=0
+            m=0
             echo "::group::npm install + audit + outdated ($dir)"
-            (cd "$dir" && npm install --ignore-scripts --no-audit --no-fund --silent) || true
-
-            # Vulnerabilities (prod-only — dev tooling vulns are rarely actionable)
-            audit_out=$( (cd "$dir" && npm audit --omit=dev --audit-level=low --json) 2>/dev/null || true )
-            echo "$audit_out" > ".audit/node_audit_${slug}.json"
-            if [ -n "$audit_out" ]; then
-              n=$(echo "$audit_out" | jq '(.metadata.vulnerabilities // {}) | [.info, .low, .moderate, .high, .critical] | map(. // 0) | add' 2>/dev/null)
+            if ! (cd "$dir" && npm install --ignore-scripts --no-audit --no-fund) > "$log" 2>&1; then
+              echo "::endgroup::"
+              mark_incomplete npm "$pkg" "npm install failed" "$log"
+              continue
             fi
-            n="${n:-0}"
-            echo "  $dir vulns: $n"
-            vulns_total=$((vulns_total + n))
+
+            # Vulnerabilities (prod-only — dev tooling vulns are rarely actionable).
+            # npm audit / npm outdated exit non-zero when they find something,
+            # so `|| true` stays — the JSON shape decides whether it ran.
+            audit_out=$( (cd "$dir" && npm audit --omit=dev --audit-level=low --json) 2>"$log" || true )
+            echo "$audit_out" > ".audit/node_audit_${slug}.json"
+            if jq -e '.metadata.vulnerabilities | type == "object"' <<<"$audit_out" >/dev/null 2>&1; then
+              n=$(echo "$audit_out" | jq '(.metadata.vulnerabilities // {}) | [.info, .low, .moderate, .high, .critical] | map(. // 0) | add')
+              n="${n:-0}"
+              echo "  $dir vulns: $n"
+              vulns_total=$((vulns_total + n))
+            else
+              { cat "$log"; printf '%s\n' "$audit_out" | head -n 20; } > "$log.tail"
+              mark_incomplete npm "$pkg" "npm audit produced no valid report" "$log.tail"
+              rm -f ".audit/node_audit_${slug}.json"
+            fi
+
+            # Full tree, dev included — read only by the allowlist step: every
+            # deferral it can grant is typically a devDependency, which the
+            # prod-only count above would never surface.
+            full_out=$( (cd "$dir" && npm audit --json) 2>"$log" || true )
+            if jq -e '.metadata.vulnerabilities | type == "object"' <<<"$full_out" >/dev/null 2>&1; then
+              echo "$full_out" > ".audit/nodefull_${slug}.json"
+            else
+              { cat "$log"; printf '%s\n' "$full_out" | head -n 20; } > "$log.tail"
+              mark_incomplete npm "$pkg" "npm audit (full tree, for the allowlist veto) produced no valid report" "$log.tail"
+            fi
 
             # Outdated (includes dev, devs care about test-tooling freshness too)
-            outdated_out=$( (cd "$dir" && npm outdated --json) 2>/dev/null || true )
-            echo "$outdated_out" > ".audit/node_outdated_${slug}.json"
-            if [ -n "$outdated_out" ]; then
-              m=$(echo "$outdated_out" | jq 'length' 2>/dev/null)
+            outdated_out=$( (cd "$dir" && npm outdated --json) 2>"$log" || true )
+            if jq -e 'type == "object" and (has("error") | not)' <<<"$outdated_out" >/dev/null 2>&1; then
+              echo "$outdated_out" > ".audit/node_outdated_${slug}.json"
+              m=$(echo "$outdated_out" | jq 'length')
+              m="${m:-0}"
+              echo "  $dir outdated: $m"
+              outdated_total=$((outdated_total + m))
+            else
+              { cat "$log"; printf '%s\n' "$outdated_out" | head -n 20; } > "$log.tail"
+              mark_incomplete npm "$pkg" "npm outdated produced no valid report" "$log.tail"
             fi
-            m="${m:-0}"
-            echo "  $dir outdated: $m"
-            outdated_total=$((outdated_total + m))
             echo "::endgroup::"
           done < .npm-projects.txt
           echo "vuln_count=$vulns_total" >> "$GITHUB_OUTPUT"
           echo "outdated_count=$outdated_total" >> "$GITHUB_OUTPUT"
+
+      # ── Deferred-major allowlist ────────────────────────────────────────
+      # Moves deliberately deferred majors out of the outdated counts and
+      # into a "Deferred by policy" table. Refused (package stays outdated,
+      # ::error:: names it) when the package has an open advisory this week
+      # or its ecosystem's scan was incomplete. A malformed file fails the job.
+      - name: Apply deferred-major allowlist
+        id: allow
+        run: |
+          mkdir -p .audit/filtered .audit/deferred
+          allowlist=.github/dependency-allowlist.json
+          if [ -f "$allowlist" ]; then
+            # shellcheck disable=SC2016
+            jq -e '
+              (.npm | type == "array") and (.pypi | type == "array")
+              and ([.npm[], .pypi[]] | all(
+                    (.package  | type == "string" and length > 0)
+                and (.deferred | type == "string" and length > 0)
+                and (.reason   | type == "string" and length > 0)
+                and (.revisit  | type == "string" and length > 0)
+                and (.recorded | type == "string" and length > 0)))
+            ' "$allowlist" >/dev/null \
+              || { echo "::error file=$allowlist::malformed — expected {\"npm\": [...], \"pypi\": [...]} with package/deferred/reason/revisit/recorded on every entry"; exit 1; }
+          else
+            echo '{"npm":[],"pypi":[]}' > "${RUNNER_TEMP}/empty-allowlist.json"
+            allowlist="${RUNNER_TEMP}/empty-allowlist.json"
+          fi
+          npm_rules=$(jq -c '.npm' "$allowlist")
+          pypi_rules=$(jq -c '.pypi' "$allowlist")
+
+          # Packages with an open advisory this week. Such a package can
+          # never be deferred, whatever the allowlist says.
+          node_vuln_pkgs='[]'
+          if ls .audit/nodefull_*.json >/dev/null 2>&1; then
+            node_vuln_pkgs=$(jq -s '
+              [ .[] | (.vulnerabilities // {}) | to_entries[]
+                | select(.value.severity != "info") | .key | ascii_downcase ]
+              | unique' .audit/nodefull_*.json)
+          fi
+          py_vuln_pkgs='[]'
+          if ls .audit/pyvuln_*.json >/dev/null 2>&1; then
+            py_vuln_pkgs=$(jq -s '
+              [ .. | objects
+                | select(((.vulns // .vulnerabilities // []) | length) > 0)
+                | (.name // .package_name // .package // empty) | ascii_downcase ]
+              | unique' .audit/pyvuln_*.json)
+          fi
+
+          # An empty advisory list only clears a package if the scan
+          # actually ran. Any incomplete entry for an ecosystem refuses
+          # every deferral in it this week. Fail closed.
+          node_unmeasured=false
+          py_unmeasured=false
+          grep -q "^npm$(printf '\t')" .audit/incomplete.txt 2>/dev/null && node_unmeasured=true
+          grep -q "^pypi$(printf '\t')" .audit/incomplete.txt 2>/dev/null && py_unmeasured=true
+
+          # shellcheck disable=SC2016
+          jq -n --argjson npm "$npm_rules" --argjson pypi "$pypi_rules" \
+                --argjson nv "$node_vuln_pkgs" --argjson pv "$py_vuln_pkgs" \
+                --argjson nu "$node_unmeasured" --argjson pu "$py_unmeasured" '
+            def rows($rules; $vuln; $unmeasured; $eco):
+              [ $rules[]
+                | .package as $p
+                | if $unmeasured
+                  then {ecosystem: $eco, package: $p, why: "unmeasured"}
+                  elif ($vuln | index($p | ascii_downcase)) != null
+                  then {ecosystem: $eco, package: $p, why: "advisory"}
+                  else empty
+                  end ];
+            rows($npm; $nv; $nu; "npm") + rows($pypi; $pv; $pu; "pypi")
+          ' > .audit/refused.json
+
+          node_veto=$(jq -c '[ .[] | select(.ecosystem == "npm")  | .package | ascii_downcase ]' .audit/refused.json)
+          py_veto=$(jq  -c '[ .[] | select(.ecosystem == "pypi") | .package | ascii_downcase ]' .audit/refused.json)
+
+          # 'deferred' is matched against the LATEST version on a dot
+          # boundary: "7" matches 7.1.2, not 8.0.0 — a deferral expires by
+          # itself when a newer major ships.
+          # shellcheck disable=SC2016
+          matched='
+            def matched($rules; $veto; $name; $latest):
+              if ($veto | index($name | ascii_downcase)) != null then []
+              else
+                [ $rules[]
+                  | . as $r
+                  | select(($r.package | ascii_downcase) == ($name | ascii_downcase)
+                           and $latest != null
+                           and ($latest == $r.deferred
+                                or ($latest | startswith($r.deferred + ".")))) ]
+              end;
+          '
+
+          jq -r '.[] | "\(.why)\t\(.ecosystem)\t\(.package)"' .audit/refused.json |
+            while IFS="$(printf '\t')" read -r why eco pkg; do
+              [ -n "$pkg" ] || continue
+              case "$why" in
+                advisory)
+                  echo "::error::allowlist entry '$pkg' ($eco) has an open advisory — the deferral is refused and the package stays in the outdated count. Stop deferring it." ;;
+                *)
+                  echo "::error::allowlist entry '$pkg' ($eco) is refused this week because the $eco scan was incomplete, so nothing cleared it. It stays in the outdated count until a complete scan." ;;
+              esac
+            done
+
+          py_total=0
+          for f in .audit/py_outdated_*.json; do
+            [ -f "$f" ] || continue
+            base=$(basename "$f")
+            label=$(basename "$f" .json | sed 's/py_outdated_//' | tr '_' '/')
+            jq --argjson rules "$pypi_rules" --argjson veto "$py_veto" "$matched"'
+              map(select(matched($rules; $veto; .name; .latest_version) | length == 0))
+            ' "$f" > ".audit/filtered/$base"
+            jq --argjson rules "$pypi_rules" --argjson veto "$py_veto" --arg project "$label" "$matched"'
+              map(. as $e
+                  | matched($rules; $veto; $e.name; $e.latest_version) as $m
+                  | select(($m | length) > 0)
+                  | {ecosystem: "pypi", project: $project, package: $e.name,
+                     current: $e.version, latest: $e.latest_version,
+                     reason: $m[0].reason, revisit: $m[0].revisit})
+            ' "$f" > ".audit/deferred/$base"
+            py_total=$((py_total + $(jq 'length' ".audit/filtered/$base")))
+          done
+
+          node_total=0
+          for f in .audit/node_outdated_*.json; do
+            [ -f "$f" ] || continue
+            base=$(basename "$f")
+            label=$(basename "$f" .json | sed 's/node_outdated_//' | tr '_' '/')
+            jq --argjson rules "$npm_rules" --argjson veto "$node_veto" "$matched"'
+              to_entries
+              | map(select(matched($rules; $veto; .key; .value.latest) | length == 0))
+              | from_entries
+            ' "$f" > ".audit/filtered/$base"
+            jq --argjson rules "$npm_rules" --argjson veto "$node_veto" --arg project "$label" "$matched"'
+              to_entries
+              | map(. as $e
+                    | matched($rules; $veto; $e.key; $e.value.latest) as $m
+                    | select(($m | length) > 0)
+                    | {ecosystem: "npm", project: $project, package: $e.key,
+                       current: ($e.value.current // "—"), latest: ($e.value.latest // "—"),
+                       reason: $m[0].reason, revisit: $m[0].revisit})
+            ' "$f" > ".audit/deferred/$base"
+            node_total=$((node_total + $(jq 'length' ".audit/filtered/$base")))
+          done
+
+          deferred=$(jq -s 'add // [] | length' .audit/deferred/*.json 2>/dev/null || echo 0)
+          refused=$(jq 'length' .audit/refused.json)
+          {
+            echo "py_outdated=$py_total"
+            echo "node_outdated=$node_total"
+            echo "deferred=${deferred:-0}"
+            echo "refused=${refused:-0}"
+          } >> "$GITHUB_OUTPUT"
+          echo "📦 Outdated after allowlist: py=$py_total node=$node_total (deferred ${deferred:-0}, refused ${refused:-0})"
+
+          # Stale entries — only for an ecosystem that produced an outdated
+          # list, and never for a refused one (that was vetoed, not unmatched).
+          seen=$(jq -s 'add // [] | map(.package)' .audit/deferred/*.json 2>/dev/null || echo '[]')
+          for eco in npm pypi; do
+            case "$eco" in
+              npm)  ls .audit/node_outdated_*.json >/dev/null 2>&1 || continue ;;
+              pypi) ls .audit/py_outdated_*.json >/dev/null 2>&1 || continue ;;
+            esac
+            vetoed=$(jq -r --arg eco "$eco" '.[] | select(.ecosystem == $eco) | .package' .audit/refused.json)
+            while IFS= read -r stale; do
+              [ -n "$stale" ] || continue
+              grep -qxF "$stale" <<<"$vetoed" && continue
+              echo "::warning::allowlist entry '$stale' ($eco) matched nothing this week — it moved on, or the entry is stale"
+            done < <(jq -r --argjson seen "$seen" --arg eco "$eco" \
+                       '.[$eco][] | .package as $p | select(($seen | index($p)) == null) | $p' "$allowlist")
+          done
 
       # ── Aggregate totals ────────────────────────────────────────────────
       - name: Compute totals
         id: totals
         run: |
           py_v="${{ steps.py-vulns.outputs.vuln_count || 0 }}"
-          py_o="${{ steps.py-outdated.outputs.outdated_count || 0 }}"
+          py_o="${{ steps.allow.outputs.py_outdated || 0 }}"
           n_v="${{ steps.node.outputs.vuln_count || 0 }}"
-          n_o="${{ steps.node.outputs.outdated_count || 0 }}"
+          n_o="${{ steps.allow.outputs.node_outdated || 0 }}"
+          deferred="${{ steps.allow.outputs.deferred || 0 }}"
           scanner="${{ steps.py-vulns.outputs.scanner || 'n/a' }}"
+          incomplete=$(grep -c . .audit/incomplete.txt 2>/dev/null || true)
+          incomplete="${incomplete:-0}"
           vulns=$((py_v + n_v))
           outdated=$((py_o + n_o))
+          if [ "$vulns" != "0" ] || [ "$outdated" != "0" ] || [ "$incomplete" != "0" ]; then
+            needs_issue=true
+          else
+            needs_issue=false
+          fi
           {
             echo "py_vulns=$py_v"
             echo "py_outdated=$py_o"
@@ -241,17 +563,21 @@ jobs:
             echo "py_scanner=$scanner"
             echo "vulns=$vulns"
             echo "outdated=$outdated"
+            echo "deferred=$deferred"
+            echo "incomplete=$incomplete"
+            echo "needs_issue=$needs_issue"
           } >> "$GITHUB_OUTPUT"
           echo "📊 Vulnerabilities: $vulns (py=$py_v, node=$n_v)"
-          echo "📊 Outdated:        $outdated (py=$py_o, node=$n_o)"
+          echo "📊 Outdated:        $outdated (py=$py_o, node=$n_o; deferred by policy: $deferred)"
+          echo "📊 Incomplete:      $incomplete manifest(s)"
 
-      # ── Build report body when there's anything to report ───────────────
+      # ── Build report body ───────────────────────────────────────────────
+      # Built every week and written to the job summary too: on a clean week
+      # (or a dry run) that is the only place the deferred table is visible.
       - name: Build report body
-        if: steps.totals.outputs.vulns != '0' || steps.totals.outputs.outdated != '0'
         id: body
         run: |
           {
-            echo 'body<<EOF_BODY'
             echo "## 🛡️ Weekly Security Report"
             echo ""
             echo "**Date**: $(date +%Y-%m-%d)"
@@ -266,17 +592,39 @@ jobs:
             echo "| Node (prod-vulns / all-outdated) | ${{ steps.totals.outputs.node_vulns }} | ${{ steps.totals.outputs.node_outdated }} |"
             echo "| **Total** | **${{ steps.totals.outputs.vulns }}** | **${{ steps.totals.outputs.outdated }}** |"
             echo ""
+            if [ -s .audit/incomplete.txt ]; then
+              echo "### ⚠️ Scan incomplete"
+              echo ""
+              echo "These manifests could **not** be scanned. Their numbers are not in the totals above — that is _not measured_, not a clean 0."
+              echo ""
+              echo "| Ecosystem | Manifest | Reason |"
+              echo "|---|---|---|"
+              while IFS="$(printf '\t')" read -r eco manifest reason; do
+                echo "| $eco | \`$manifest\` | $reason |"
+              done < .audit/incomplete.txt
+              echo ""
+              idx=0
+              while IFS="$(printf '\t')" read -r eco manifest reason; do
+                idx=$((idx + 1))
+                echo "<details><summary>$eco — <code>$manifest</code>: last 40 lines of output</summary>"
+                echo ""
+                echo '```text'
+                cat ".audit/incomplete/${idx}.log" 2>/dev/null || echo "(no output captured)"
+                echo '```'
+                echo "</details>"
+                echo ""
+              done < .audit/incomplete.txt
+            fi
             if [ "${{ steps.totals.outputs.vulns }}" != "0" ]; then
               echo "### 🚨 Vulnerabilities"
               echo ""
               echo "<details><summary>Python (raw JSON from ${{ steps.totals.outputs.py_scanner }})</summary>"
               echo ""
               echo '```json'
-              # Surface findings only (drop noise)
               if [ "${{ steps.totals.outputs.py_scanner }}" = "safety" ]; then
-                jq -s '[.[] | (.scan_results.projects // [])[]?.files[]?.results.dependencies[]? | select((.vulnerabilities // []) | length > 0)]' .audit/py_*.json 2>/dev/null | head -300 || echo "(no python findings parsed)"
+                jq -s '[.[] | (.scan_results.projects // [])[]?.files[]?.results.dependencies[]? | select((.vulnerabilities // []) | length > 0)]' .audit/pyvuln_*.json 2>/dev/null | head -300 || echo "(no python findings parsed)"
               else
-                jq -s '[.[] | (.dependencies // [])[]? | select((.vulns // []) | length > 0)]' .audit/py_*.json 2>/dev/null | head -300 || echo "(no python findings parsed)"
+                jq -s '[.[] | (.dependencies // [])[]? | select((.vulns // []) | length > 0)]' .audit/pyvuln_*.json 2>/dev/null | head -300 || echo "(no python findings parsed)"
               fi
               echo '```'
               echo "</details>"
@@ -292,8 +640,7 @@ jobs:
             if [ "${{ steps.totals.outputs.outdated }}" != "0" ]; then
               echo "### 📦 Outdated dependencies"
               echo ""
-              # Python outdated table
-              for f in .audit/py_outdated_*.json; do
+              for f in .audit/filtered/py_outdated_*.json; do
                 [ -f "$f" ] || continue
                 [ "$(jq 'length' "$f" 2>/dev/null)" = "0" ] && continue
                 label=$(basename "$f" .json | sed 's/py_outdated_//' | tr '_' '/')
@@ -304,8 +651,7 @@ jobs:
                 jq -r '.[] | "| \(.name) | \(.version) | \(.latest_version // .latest) | \(.latest_filetype // "wheel") |"' "$f" 2>/dev/null
                 echo ""
               done
-              # Node outdated table
-              for f in .audit/node_outdated_*.json; do
+              for f in .audit/filtered/node_outdated_*.json; do
                 [ -f "$f" ] || continue
                 content=$(cat "$f")
                 [ -z "$content" ] || [ "$content" = "{}" ] && continue
@@ -318,6 +664,26 @@ jobs:
                 echo ""
               done
             fi
+            if [ "$(jq 'length' .audit/refused.json 2>/dev/null || echo 0)" != "0" ]; then
+              echo "### 🚨 Deferrals refused"
+              echo ""
+              echo "Listed in \`.github/dependency-allowlist.json\`, but counted as outdated above this week:"
+              echo ""
+              echo "| Ecosystem | Package | Why |"
+              echo "|---|---|---|"
+              jq -r '.[] | "| \(.ecosystem) | \(.package) | " + (if .why == "advisory" then "open advisory — stop deferring it" else "scan incomplete — nothing cleared it" end) + " |"' .audit/refused.json
+              echo ""
+            fi
+            if [ "${{ steps.totals.outputs.deferred }}" != "0" ]; then
+              echo "### ⏸️ Deferred by policy"
+              echo ""
+              echo "Recorded in \`.github/dependency-allowlist.json\` and excluded from the counts above."
+              echo ""
+              echo "| Package | Current | Latest | Reason | Revisit |"
+              echo "|---|---|---|---|---|"
+              jq -rs 'add // [] | .[] | "| \(.package) (\(.ecosystem), \(.project)) | \(.current) | \(.latest) | \(.reason) | \(.revisit) |"' .audit/deferred/*.json
+              echo ""
+            fi
             echo "### 🛠️ Suggested fixes"
             echo ""
             echo "- **Python**: \`safety scan --apply-updates\` (or \`pip-audit --fix\`); for pinned files bump the version and re-run."
@@ -326,6 +692,11 @@ jobs:
             echo ""
             echo "---"
             echo "_Automated by \`.github/workflows/weekly-security-report.yml\`. Next run: Monday 09:00 UTC._"
+          } > .audit/report.md
+          cat .audit/report.md >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo 'body<<EOF_BODY'
+            cat .audit/report.md
             echo EOF_BODY
           } >> "$GITHUB_OUTPUT"
 
@@ -345,7 +716,7 @@ jobs:
             core.setOutput('existing_number', existing ? existing.number : '');
 
       - name: Create or update issue (findings present)
-        if: steps.totals.outputs.vulns != '0' || steps.totals.outputs.outdated != '0'
+        if: steps.totals.outputs.needs_issue == 'true' && !inputs.dry_run
         uses: actions/github-script@v9
         env:
           BODY: ${{ steps.body.outputs.body }}
@@ -384,18 +755,21 @@ jobs:
             }
 
       - name: Close stale clean-week report
-        if: steps.totals.outputs.vulns == '0' && steps.totals.outputs.outdated == '0' && steps.find.outputs.existing_number != ''
+        if: steps.totals.outputs.needs_issue == 'false' && steps.find.outputs.existing_number != '' && !inputs.dry_run
         uses: actions/github-script@v9
         env:
           EXISTING: ${{ steps.find.outputs.existing_number }}
+          DEFERRED: ${{ steps.totals.outputs.deferred }}
         with:
           script: |
             const num = parseInt(process.env.EXISTING, 10);
+            const deferred = parseInt(process.env.DEFERRED || '0', 10);
+            const note = deferred > 0 ? ` ${deferred} deferred by policy — see the run summary.` : '';
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: num,
-              body: `✅ This week's scan is clean (0 vulnerabilities, 0 outdated). Auto-closing — next run on Monday 09:00 UTC.`,
+              body: `✅ This week's scan is clean (0 vulnerabilities, 0 outdated).${note} Auto-closing — next run on Monday 09:00 UTC.`,
             });
             await github.rest.issues.update({
               owner: context.repo.owner,
@@ -406,7 +780,22 @@ jobs:
             });
             core.notice(`Auto-closed clean-week report #${num}`);
 
+      - name: Dry run — issue left untouched
+        if: inputs.dry_run
+        run: |
+          echo "🧪 Dry run: the report is in the job summary; no issue was created, updated or closed."
+
       - name: All clear
-        if: steps.totals.outputs.vulns == '0' && steps.totals.outputs.outdated == '0'
+        if: steps.totals.outputs.needs_issue == 'false'
         run: |
           echo "✅ No vulnerabilities and no outdated dependencies."
+
+      # A scan that could not measure something must not finish green.
+      - name: Fail the run when the scan was incomplete
+        run: |
+          if [ -s .audit/incomplete.txt ]; then
+            echo "::error::$(grep -c . .audit/incomplete.txt) manifest(s) could not be scanned — see the ⚠️ Scan incomplete section of the report"
+            cut -f1,2 .audit/incomplete.txt
+            exit 1
+          fi
+          echo "Scan complete."
